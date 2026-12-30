@@ -5,9 +5,9 @@ name=Phone Projection after Wi-Fi Use
 favicon=files/icon.png
 type=application
 package-version=1.0.2
-short-desc="Projection hotspot whenever Wi-Fi is off; restarts keep Wi-Fi."
-detailed-desc="Wi-Fi off means the hotspot wireless CarPlay and Android Auto use, with the phone on Bluetooth joining it: when you turn Wi-Fi off, and when you leave the Wi-Fi settings, which turn it off. A restart with Wi-Fi on comes back with Wi-Fi on."
-changelog="Hotspot whenever Wi-Fi is off; restarts keep Wi-Fi as it was"
+short-desc="Projection hotspot whenever Wi-Fi is off, and after a restart."
+detailed-desc="Wi-Fi off means the hotspot wireless CarPlay and Android Auto use, with the phone on Bluetooth joining it: when you turn Wi-Fi off, and when you leave the Wi-Fi settings, which turn it off. After a restart Wi-Fi is off."
+changelog="Hotspot whenever Wi-Fi is off, and after every restart"
 os=any
 models=any
 depends=usb-handler@>=1.17.2,projection.carplay-aa@>=1.0.0
@@ -17,8 +17,8 @@ depends=usb-handler@>=1.17.2,projection.carplay-aa@>=1.0.0
 ; the units WifiService starts the projection access point on (wireless CarPlay or Android Auto). wlan0 then follows
 ; the Wi-Fi switch (wifi_on, which WifiService saves before it acts): off, the projection access point (apMode 2,
 ; setWifiApEnabledForConnectivity); on, client Wi-Fi.
-; - Boot: WifiService's WifiInitThread starts the access point whatever wifi_on is, and checkAndStartWifi never turns
-;   client Wi-Fi back on. With wifi_on on, the access point goes off and client Wi-Fi on (within 3 min of boot).
+; - Boot, with Wi-Fi on before it: EV6 and newer Ioniq 5 start the access point and leave wifi_on at 1; the Hyundai/Kia
+;   main images and Ioniq 5 V011 turn client Wi-Fi on instead. Wi-Fi goes off on both (within 90 s of boot).
 ; - Client Wi-Fi from on to off: the access point starts 1.5 s later, unless client Wi-Fi is wanted on again or an
 ;   access point is up or starting by then (the owner's hotspot, "Hotspot, continue").
 ; - The stock Wi-Fi settings screen (WifiClientSettings.onResume) turns the access point off each time it comes to

@@ -28,22 +28,23 @@ import java.util.Set;
 
 /**
  * projection.wifi-recovery: wlan0 follows the Wi-Fi switch. Off, the default: the access point wireless CarPlay and
- * Android Auto use, with the phone on Bluetooth asked to join it. On: client Wi-Fi, after a restart too.
- * Shipped as smali in files/porter/delta (contributed on feature/epp-ewf, compiled against the unit's framework, which
- * has the OEM WifiManager and ExtendedWindowManager calls the SDK lacks).
+ * Android Auto use, with the phone on Bluetooth asked to join it. On: client Wi-Fi, until it is turned off or the
+ * restart.
+ * Shipped as smali in files/porter/delta (native/build.py; compiled against tests/fake, which has the OEM WifiManager and
+ * ExtendedWindowManager calls the SDK lacks).
  *
  * wlan0 is either the projection access point (apMode 2, setWifiApEnabledForConnectivity; the owner's hotspot is
  * another) or a Wi-Fi client. On a unit with wireless CarPlay or Android Auto, the firmware:
- * - starts the projection access point at every boot (WifiService's WifiInitThread) and never turns client Wi-Fi back
- *   on (checkAndStartWifi only reads wifi_on), whatever the switch was;
+ * - with Wi-Fi on before a restart, starts the projection access point all the same and leaves wifi_on at 1 (EV6, newer
+ *   Ioniq 5), or turns client Wi-Fi on in its place (the Hyundai/Kia main images, Ioniq 5 V011);
  * - drops a request for the access point while client Wi-Fi is on, and a client toggle while the access point is up;
  * - starts nothing when client Wi-Fi goes off, until the next boot;
  * - turns the access point off (setWifiApEnabled) each time its Wi-Fi settings screen comes to the front
  *   (WifiClientSettings.onResume), as on this unit wlan0 may be either (WifiManager.getEnableWIFIAPMode).
  *
  * So this, on the units WifiService starts the access point on (the same system features):
- * - at boot, when Wi-Fi was on before it (wifi_on, which WifiService saves before it acts), turns the access point the
- *   firmware started off and client Wi-Fi on, as a phone does;
+ * - after a restart with Wi-Fi on before it (wifi_on, which WifiService saves before it acts), turns Wi-Fi off once the
+ *   firmware has started either: an access point that is up stays, client Wi-Fi makes way for one;
  * - each time client Wi-Fi goes from on to off, starts the access point DELAY_MS later, unless the owner wants client
  *   Wi-Fi again by then or an access point is up or starting: the owner's hotspot and the stock "Hotspot, continue"
  *   turn client Wi-Fi off for an access point of their own;
@@ -75,8 +76,8 @@ public final class NemWifiAp extends BroadcastReceiver implements Runnable, Hand
     static final long HANDOFF_MS = 2000;
     /** looks for wlan0's address, HANDOFF_MS apart, before the phone is left alone */
     static final int HANDOFF_TRIES = 3;
-    /** uptime within which PhoneProjection starts with the boot: client Wi-Fi comes back if it was on before */
-    static final long BOOT_MS = 180000;
+    /** uptime within which the firmware's own start of Wi-Fi is over (about 30 s): Wi-Fi on later is the owner's */
+    static final long BOOT_MS = 90000;
     /** without the firmware's window visibility: how often to look whether the Wi-Fi settings are still in front */
     static final long POLL_MS = 2000;
     /** run(): start the access point, a phone joining it once up (RESTORE); ask the phone (HANDOFF); start it once the
@@ -104,10 +105,10 @@ public final class NemWifiAp extends BroadcastReceiver implements Runnable, Hand
     static NemWifiAp self;
     /** the application context, for run() after a window change */
     private static Context app;
-    /** Wi-Fi was on before this boot: client Wi-Fi takes the place of the access point the firmware starts */
-    private static boolean bootClient;
-    /** the access point is going off for client Wi-Fi (bootClient): client Wi-Fi goes on once it is off */
-    private static boolean clientNext;
+    /** Wi-Fi was on before this boot: it goes off once the firmware has started client Wi-Fi or an access point */
+    private static boolean bootOff;
+    /** client Wi-Fi went off for that: a phone is asked to join, also when wireless.projection starts the access point */
+    private static boolean bootAsk;
     /** the Wi-Fi settings turned the access point off with Wi-Fi off: it comes back once they no longer show */
     private static boolean waitSettings;
     /** the firmware took the window listener: it says when the Wi-Fi settings show */
@@ -145,10 +146,10 @@ public final class NemWifiAp extends BroadcastReceiver implements Runnable, Hand
             } catch (Throwable t) {
                 Log.e(TAG, "no window visibility: " + t);
             }
-            bootClient = SystemClock.elapsedRealtime() < BOOT_MS && wifiWanted(app);
+            bootOff = wifiWanted(app);
             Log.i(TAG, "armed (projection access point " + (projectionUp ? "up" : "down") + ", client Wi-Fi "
-                    + (clientOn ? "on" : "off") + (bootClient ? ", on before the restart" : "") + ")");
-            if (bootClient) toClient(app);
+                    + (clientOn ? "on" : "off") + ")");
+            offAfterRestart(app);
         } catch (Throwable t) {
             Log.e(TAG, "not armed: " + t);
         }
@@ -166,10 +167,7 @@ public final class NemWifiAp extends BroadcastReceiver implements Runnable, Hand
                     projectionUp = wm.getWifiApMode() == AP_MODE_CONNECTIVITY;
                     waitSettings = false;
                     Log.i(TAG, "access point up (" + (projectionUp ? "projection" : "hotspot") + ")");
-                    if (projectionUp && bootClient && SystemClock.elapsedRealtime() < BOOT_MS && wifiWanted(c)) {
-                        toClient(c); // the firmware's boot access point, up after this was armed
-                        return;
-                    }
+                    offAfterRestart(c);
                     if (!handoff) return;
                     handoff = false;
                     if (!projectionUp) return;
@@ -178,15 +176,10 @@ public final class NemWifiAp extends BroadcastReceiver implements Runnable, Hand
                     if (st == AP_ENABLING) return;
                     handoff = false; // down, or failed to start
                     if (next == HANDOFF) handler.removeCallbacks(this); // no phone to ask on it any more
-                    if (clientNext && (st == AP_DISABLED || st == AP_FAILED)) {
-                        clientNext = false;
-                        WifiManager wm = (WifiManager) c.getSystemService(Context.WIFI_SERVICE);
-                        Log.i(TAG, "Wi-Fi was on before the restart: client Wi-Fi on: " + wm.setWifiEnabled(true));
-                    }
                     if ((st != AP_DISABLING && st != AP_DISABLED) || !projectionUp) return;
                     projectionUp = false;
                     Log.i(TAG, "projection access point down");
-                    if (clientOn || clientNext || wifiWanted(c) || !settingsShown(c)) return;
+                    if (clientOn || wifiWanted(c) || !settingsShown(c)) return;
                     waitSettings = true;
                     Log.i(TAG, "the Wi-Fi settings turned it off with Wi-Fi off: it comes back once they close");
                     if (windows) return; // handleMessage() hears it
@@ -196,6 +189,7 @@ public final class NemWifiAp extends BroadcastReceiver implements Runnable, Hand
                 if (st == CLIENT_DISABLING || st == CLIENT_ENABLING || st == CLIENT_ENABLED) {
                     clientOn = true;
                     waitSettings = false; // client Wi-Fi it is
+                    if (st != CLIENT_DISABLING) offAfterRestart(c);
                     return;
                 }
                 if (st != CLIENT_DISABLED || !clientOn) return;
@@ -248,6 +242,8 @@ public final class NemWifiAp extends BroadcastReceiver implements Runnable, Hand
     }
 
     static void restore(Context c) {
+        boolean ask = bootAsk;
+        bootAsk = false;
         try {
             WifiManager wm = (WifiManager) c.getSystemService(Context.WIFI_SERVICE);
             int client = wm.getWifiState(), ap = wm.getWifiApState();
@@ -258,6 +254,10 @@ public final class NemWifiAp extends BroadcastReceiver implements Runnable, Hand
             if (ap == AP_ENABLING || ap == AP_ENABLED) {
                 Log.i(TAG, "Wi-Fi off: an access point is already " + (ap == AP_ENABLED ? "up" : "starting")
                         + " (mode " + wm.getWifiApMode() + ")");
+                if (ask && wm.getWifiApMode() == AP_MODE_CONNECTIVITY) {
+                    if (ap == AP_ENABLED) self.later(c, HANDOFF);
+                    else handoff = true;
+                }
                 return;
             }
             if (!wireless(c)) {
@@ -274,25 +274,21 @@ public final class NemWifiAp extends BroadcastReceiver implements Runnable, Hand
         }
     }
 
-    /** Wi-Fi was on before the restart: the access point the firmware starts at boot makes way for client Wi-Fi */
-    static void toClient(Context c) {
-        try {
-            WifiManager wm = (WifiManager) c.getSystemService(Context.WIFI_SERVICE);
-            int client = wm.getWifiState(), ap = wm.getWifiApState();
-            if (client == CLIENT_ENABLING || client == CLIENT_ENABLED) return;
-            if (ap == AP_DISABLING) {
-                clientNext = true;
-            } else if (ap == AP_ENABLING || ap == AP_ENABLED) {
-                clientNext = true;
-                Log.i(TAG, "Wi-Fi was on before the restart: the access point makes way for it: "
-                        + wm.setWifiApEnabledForConnectivity(wm.getWifiApConfiguration(), false));
-            } else {
-                Log.i(TAG, "Wi-Fi was on before the restart: client Wi-Fi on: " + wm.setWifiEnabled(true));
-            }
-        } catch (Throwable t) {
-            clientNext = false;
-            Log.e(TAG, "client Wi-Fi not back: " + t);
+    /** Wi-Fi was on before the restart: off, as on every car, which also saves it as off. With an access point up that is
+     *  all it does (WifiController drops the toggle); client Wi-Fi goes off, and restore() has the access point follow */
+    static void offAfterRestart(Context c) {
+        if (!bootOff) return;
+        if (SystemClock.elapsedRealtime() >= BOOT_MS) {
+            bootOff = false;
+            return;
         }
+        WifiManager wm = (WifiManager) c.getSystemService(Context.WIFI_SERVICE);
+        int client = wm.getWifiState(), ap = wm.getWifiApState();
+        boolean on = client == CLIENT_ENABLING || client == CLIENT_ENABLED;
+        if (!on && ap != AP_ENABLING && ap != AP_ENABLED) return; // the firmware has started neither yet
+        bootOff = false;
+        bootAsk = on;
+        Log.i(TAG, "Wi-Fi was on before the restart: off now: " + wm.setWifiEnabled(false));
     }
 
     /** the projection access point this started is up: the phone that waits for it is asked to join */
